@@ -12,9 +12,9 @@ kept its syntax, and the day-to-day key bindings kept their meaning.
 
 `reader.py` is four layers in one file, in that order:
 
-- **storage**: stdlib `sqlite3` over `~/.local/state/grab/cache.db`, four
-  queries: list a feed's items, insert new items by guid, flip `unread`, save
-  `etag`/`lastmodified`.
+- **storage**: stdlib `sqlite3` over `~/.local/state/grab/cache.db`, five
+  queries: list a feed's items, list recent items across feeds, insert new items
+  by guid, flip `unread`, save `etag`/`lastmodified`.
 - **fetching**: `feedparser` per feed, conditional requests via
   `If-None-Match` / `If-Modified-Since`, up to 8 feeds at a time in a thread
   pool. One feed failing does not end the round.
@@ -34,8 +34,9 @@ and are imported here. The CLI and the reader run the same code.
    old items: the rows stay. This makes newsboat's cleanup bug structurally
    impossible.
 2. **`unread` changes in exactly two places.** A new row inserts with 1, and
-   reading an article sets it to 0. Newsboat also reset unread when an item's
-   content changed; that behaviour is deliberately gone.
+   `mark_read()` sets it to 0. Three things call it: opening an article, starting
+   its export, and `A`. Nothing ever sets it back to 1. Newsboat also reset unread
+   when an item's content changed; that behaviour is deliberately gone.
 3. **The schema is frozen.** No columns added, none changed, unused columns
    (`enclosure_*`, `flags`, `base`) carried along untouched. `journal_mode` is
    WAL, which is a logging change rather than a schema change: the UI
@@ -63,6 +64,28 @@ selected for a retry. Both lists bind `b` — the feed list too, so backing out
 does not strand a selection — and `u` clears it from either. With nothing
 selected, `b` in the article list ticks the cursor row first and exports that,
 so a failed start leaves it selected like any other row.
+
+A started export marks the article read, so it does not come back to be exported
+twice. Started, not finished: nothing comes back from the `--bg` process, and a
+fetch that fails later reports itself by notification and in grab.log.
+
+## Recent view and catching up
+
+The first row of the feed list opens the last 7 days across today's feeds, newest
+first, with a feed column. It is an `ArticlesScreen` like any other, so every key
+works there and `/` searches across feeds. Each feed contributes at most its 10
+newest: Hacker News alone was 409 of 504 items in a measured week, and without the
+cap the view is Hacker News with everything else buried. The rest of a busy feed
+is in its own list.
+
+`A` marks read, for a backlog nobody will read: in the article list exactly the
+visible rows, so a filter narrows it; in the feed list everything the cursor row
+would open. There is no undo.
+
+Both lists keep the cursor on the same row across a reload, or on the next one
+still there when that row is gone. Otherwise a second `A` would clear a feed you
+never pointed at, and the hourly refresh would move the cursor off the article you
+were about to open.
 
 ## Reading view
 

@@ -7,7 +7,7 @@ fetching (feedparser), session (read-marking and producers), and UI (Textual).
 
 Invariants, documented in design/reader.md. Change the doc before the code:
 - No DELETE. Feeds that rotate out or get unsubscribed keep their rows.
-- unread changes in exactly two places: 1 on insert, 0 when read.
+- unread changes in exactly two places: 1 on insert, 0 in mark_read().
 """
 import os
 import sys
@@ -103,13 +103,30 @@ def feeds_with_unread(conn) -> dict[str, int]:
 
 def items_of(conn, feedurl: str) -> list[sqlite3.Row]:
     return conn.execute(
-        "SELECT id, guid, title, author, url, unread, pubDate, content FROM rss_item "
+        "SELECT id, guid, title, author, url, unread, pubDate, content, feedurl FROM rss_item "
         "WHERE feedurl=? AND deleted=0 ORDER BY pubDate DESC, id DESC", (feedurl,)).fetchall()
 
 
-def mark_read(conn, item_id: int) -> None:
+RECENT_DAYS, RECENT_PER_FEED = 7, 10   # the cap: HN alone was 409 of 504 items in one week
+
+
+def recent_items(conn, feedurls: list[str]) -> list[sqlite3.Row]:
+    """The last RECENT_DAYS across these feeds, newest first. The rank counts read
+    items too, so reading one does not pull an older one in. The upper bound keeps a
+    feed with bogus future dates from sitting on top forever."""
+    now = int(time.time())
+    return conn.execute(
+        "SELECT * FROM (SELECT id, guid, title, author, url, unread, pubDate, content, feedurl,"
+        " row_number() OVER (PARTITION BY feedurl ORDER BY pubDate DESC, id DESC) AS nth"
+        " FROM rss_item WHERE deleted=0 AND pubDate BETWEEN ? AND ?"
+        f" AND feedurl IN ({','.join('?' * len(feedurls))}))"
+        " WHERE nth<=? ORDER BY pubDate DESC, id DESC",
+        (now - RECENT_DAYS * 86400, now + 86400, *feedurls, RECENT_PER_FEED)).fetchall()
+
+
+def mark_read(conn, *guids: str) -> None:
     try:
-        conn.execute("UPDATE rss_item SET unread=0 WHERE id=?", (item_id,))
+        conn.executemany("UPDATE rss_item SET unread=0 WHERE guid=?", [(g,) for g in guids])
         conn.commit()
     except sqlite3.Error:
         conn.rollback()
@@ -327,7 +344,7 @@ class ReadingSession:
         exception: the UI shows the error and leaves the row unread, but the article
         still opens."""
         try:
-            mark_read(self.conn, self.row["id"])
+            mark_read(self.conn, self.row["guid"])
         except sqlite3.Error as e:
             return e
         self.row["unread"] = 0
@@ -409,6 +426,27 @@ Footer .footer--key { color: #5fd7d7; }
 
 UNREAD, READ, MARK = "bold #d0d0d0", "#585858", "#5fd7d7 bold"
 
+RECENT = "recent"                    # feed-list row key; every other key is a feed url
+
+
+def cursor_key(table: DataTable) -> str | None:
+    if table.row_count == 0:
+        return None
+    return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+
+
+def refill(table: DataTable, rows) -> None:
+    """Replace every row with (key, cells), keeping the viewport, and the cursor on the
+    same key or, when that is gone, on the next old row still there. Not on the same
+    index: rows above can go in the same reload, and that would skip one."""
+    at, scroll = table.cursor_row, table.scroll_y
+    below = [k.value for k in table.rows][at:]
+    table.clear()
+    for k, cells in rows:
+        table.add_row(*cells, key=k)
+    table.scroll_to(y=scroll, animate=False)
+    table.move_cursor(row=next((table.get_row_index(k) for k in below if k in table.rows), at))
+
 
 class StreamScreen(Screen):
     """Reading screen: renders what the session produces, o / t switch modes in
@@ -479,8 +517,8 @@ class StreamScreen(Screen):
 
 
 class ArticlesScreen(Screen):
-    """One feed's articles. Space multi-selects and the selection accumulates across
-    feeds (it lives on the app), b exports the batch."""
+    """One feed's articles, or the recent ones of every feed. Space multi-selects and
+    the selection accumulates across feeds (it lives on the app), b exports the batch."""
 
     BINDINGS = [
         ("q", "back", "Back"),
@@ -491,6 +529,7 @@ class ArticlesScreen(Screen):
         ("o", "original", "Full text"),
         ("t", "chinese", "Chinese"),
         ("w", "browser", "Browser"),
+        ("A", "catch_up", "Mark all read"),
         ("r", "refresh", "Refresh"),
         ("slash", "filter", "Filter"),
         Binding("escape", "clear_filter", show=False),
@@ -498,15 +537,15 @@ class ArticlesScreen(Screen):
         Binding("right", "open", priority=True, show=False),
     ]
 
-    def __init__(self, feedurl: str):
+    def __init__(self, source: str):
         super().__init__()
-        self.feedurl = feedurl
+        self.source = source                 # a feed url, or RECENT
         self.rows: dict[str, sqlite3.Row | dict] = {}   # str(id) -> row (a dict once read)
         self.terms: tuple[str, ...] = ()     # casefolded filter words, all must match; () = off
 
     def compose(self) -> ComposeResult:
         table = DataTable(cursor_type="row", zebra_stripes=True)
-        table.add_columns("Sel", "New", "Date", "Title")
+        table.add_columns("Sel", "New", "Date", *(["Feed"] if self.source == RECENT else []), "Title")
         yield table
         box = Input(placeholder="filter titles — enter keeps it, esc clears it", id="filter")
         box.display = False
@@ -518,29 +557,23 @@ class ArticlesScreen(Screen):
         self.load()
 
     def load(self) -> None:
-        table = self.query_one(DataTable)
-        table.clear()
-        self.rows.clear()
-        for r in items_of(self.app.conn, self.feedurl):
-            title = r["title"].casefold()
-            if any(t not in title for t in self.terms):
-                continue                             # filtered out: not in rows either, so
-            self.rows[str(r["id"])] = r              # a / u / b see only the visible set
-            table.add_row(*self.cells(r), key=str(r["id"]))
+        # Filtered out means not in rows either, so a / A see only the visible set
+        self.rows = {str(r["id"]): r for r in self.app.items(self.source)
+                     if all(t in r["title"].casefold() for t in self.terms)}
+        self.names = self.app.feed_names()
+        refill(self.query_one(DataTable), ((k, self.cells(r)) for k, r in self.rows.items()))
 
     def cells(self, r) -> tuple:
         picked = r["guid"] in self.app.selected
         return (Text("[x]" if picked else "[ ]", style=MARK if picked else READ),
                 Text("N" if r["unread"] else " ", style=UNREAD if r["unread"] else READ),
                 Text(time.strftime("%m-%d", time.localtime(r["pubDate"])), style=READ),
+                *([Text(self.names[r["feedurl"]][:24], style=READ)] if self.source == RECENT else []),
                 Text(r["title"], style=UNREAD if r["unread"] else READ))
 
     def current(self) -> sqlite3.Row | None:
-        table = self.query_one(DataTable)
-        if table.row_count == 0:
-            return None
-        key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
-        return self.rows[key.value]
+        key = cursor_key(self.query_one(DataTable))
+        return self.rows[key] if key else None
 
     def repaint(self, r) -> None:
         table = self.query_one(DataTable)
@@ -580,8 +613,11 @@ class ArticlesScreen(Screen):
         if not self.app.selected and (r := self.current()):
             self.app.selected[r["guid"]] = (r["url"], r["title"])
         self.app.export_selected()
-        for row in self.rows.values():
-            self.repaint(row)
+        self.load()
+
+    def action_catch_up(self) -> None:
+        self.app.catch_up(self.rows.values())
+        self.load()
 
     # -- reading --
     def open_reading(self, mode: str) -> None:
@@ -620,8 +656,12 @@ class ArticlesScreen(Screen):
         self.query_one(DataTable).focus()
 
     def on_input_changed(self, ev: Input.Changed) -> None:
-        self.terms = tuple(ev.value.casefold().split())
+        terms = tuple(ev.value.casefold().split())
+        if terms == self.terms:                      # a trailing space, or esc already reset it
+            return
+        self.terms = terms
         self.load()
+        self.query_one(DataTable).move_cursor(row=0)   # a new search starts at its first match
 
     def on_input_submitted(self, _) -> None:
         if not self.terms:
@@ -659,13 +699,15 @@ class ArticlesScreen(Screen):
 
 
 class FeedsScreen(Screen):
-    """Feed list: only feeds scheduled for today that still have something unread."""
+    """Feed list: the recent view, then the feeds scheduled for today, each only while
+    it still has something unread."""
 
     BINDINGS = [
         ("q", "quit_app", "Quit"),
         ("r", "refresh", "Refresh"),
         ("b", "export", "Export"),
         ("u", "clear", "Clear"),
+        ("A", "catch_up", "Mark feed read"),
         Binding("left", "noop", priority=True, show=False),
         Binding("right", "open", priority=True, show=False),
     ]
@@ -684,22 +726,17 @@ class FeedsScreen(Screen):
         self.load()
 
     def load(self) -> None:
-        table = self.query_one(DataTable)
-        table.clear()
         counts = feeds_with_unread(self.app.conn)
-        saved = {r["rssurl"]: r["title"] for r in self.app.conn.execute(
-            "SELECT rssurl,title FROM rss_feed")}
-        for url, name in ((f.url, f.name(saved.get(f.url))) for f in self.app.feeds):
-            if n := counts.get(url, 0):
-                table.add_row(Text(str(n), style=MARK),
-                              Text(name, style=UNREAD), key=url)
-        if table.row_count == 0:
-            table.add_row(Text("-", style=READ), Text("All caught up — press r to refresh", style=READ),
-                          key="")
+        counts[RECENT] = sum(r["unread"] for r in self.app.items(RECENT))
+        names = {RECENT: f"Last {RECENT_DAYS} days", **self.app.feed_names()}
+        rows = [(key, (Text(str(n), style=MARK), Text(name, style=UNREAD)))
+                for key, name in names.items() if (n := counts.get(key, 0))]
+        refill(self.query_one(DataTable), rows or [
+            ("", (Text("-", style=READ), Text("All caught up — press r to refresh", style=READ)))])
 
     def on_data_table_row_selected(self, ev) -> None:
-        if url := ev.row_key.value:
-            self.app.push_screen(ArticlesScreen(url))
+        if source := ev.row_key.value:
+            self.app.push_screen(ArticlesScreen(source))
 
     def action_open(self) -> None:
         self.query_one(DataTable).action_select_cursor()
@@ -712,12 +749,18 @@ class FeedsScreen(Screen):
 
     def action_export(self) -> None:
         self.app.export_selected()
+        self.load()
 
     def action_clear(self) -> None:
         """u here too: a failed-start orphan whose feed no longer shows would
         otherwise be stuck in the selection with no way to drop it."""
         self.app.selected.clear()
         self.notify("Selection cleared")
+
+    def action_catch_up(self) -> None:
+        if source := cursor_key(self.query_one(DataTable)):
+            self.app.catch_up(self.app.items(source))
+            self.load()
 
     def action_quit_app(self) -> None:
         self.app.exit()
@@ -743,9 +786,33 @@ class Reader(App):
         self.set_interval(RELOAD_MINUTES * 60, self.do_refresh)
         self.do_refresh()
 
+    def items(self, source: str) -> list[sqlite3.Row]:
+        """What a feed-list row opens."""
+        if source == RECENT:
+            return recent_items(self.conn, [f.url for f in self.feeds])
+        return items_of(self.conn, source)
+
+    def feed_names(self) -> dict[str, str]:
+        saved = {r["rssurl"]: r["title"] for r in self.conn.execute(
+            "SELECT rssurl,title FROM rss_feed")}
+        return {f.url: f.name(saved.get(f.url)) for f in self.feeds}
+
+    def mark_read(self, guids) -> bool:
+        try:
+            mark_read(self.conn, *guids)
+        except sqlite3.Error as e:
+            self.notify(f"Could not mark as read: {e}", severity="error")
+            return False
+        return True
+
+    def catch_up(self, rows) -> None:
+        guids = [r["guid"] for r in rows if r["unread"]]
+        if self.mark_read(guids):
+            self.notify(f"{len(guids)} marked read")
+
     def export_selected(self) -> None:
-        """Hand the accumulated selection to grab, dropping what started; both
-        lists bind b here. The UI only starts the work: fetching, translating,
+        """Hand the accumulated selection to grab, dropping what started and marking
+        it read; both lists bind b here. The UI only starts the work: fetching, translating,
         writing, logging, and notifying all happen in the --bg processes and
         nothing comes back."""
         picked = list(self.selected.items())     # (guid, (url, title)): one order for
@@ -758,11 +825,12 @@ class Reader(App):
             self.notify(f"Export could not start: {e}", severity="error")
             return
         # By index, not by comparing (url, title): the same story on two feeds is identical
-        for (guid, _), err in zip(picked, errs):
-            if err is None:
-                del self.selected[guid]          # started, so drop it; failures stay for a retry
-        if started := sum(1 for e in errs if e is None):
-            self.notify(f"{started} queued for background export")
+        started = [guid for (guid, _), err in zip(picked, errs) if err is None]
+        for guid in started:
+            del self.selected[guid]              # started, so drop it; failures stay for a retry
+        if started:
+            self.mark_read(started)
+            self.notify(f"{len(started)} queued for background export")
         if broke := [e for e in errs if e is not None]:
             self.notify(f"{len(broke)} could not start: {broke[0]}", severity="error")
 

@@ -147,8 +147,11 @@ def extract(url: str) -> tuple[str, str] | None:
     html = resp.data                             # bytes; lxml honours the declared encoding
     # Most in-page links are relative and die once the text leaves the site. lxml also
     # handles <base href> and //host/path, which a regex would miss. trafilatura takes
-    # the lxml tree directly rather than reparsing.
-    tree = lxml.html.document_fromstring(html)
+    # the lxml tree directly rather than reparsing. Its own parser drops comments and
+    # processing instructions; given a tree it does not, and a comment inside a heading
+    # crashes it.
+    tree = lxml.html.document_fromstring(
+        html, parser=lxml.html.HTMLParser(remove_comments=True, remove_pis=True))
     tree.make_links_absolute(url, handle_failures="discard")
     body = trafilatura.extract(
         tree, output_format="markdown",

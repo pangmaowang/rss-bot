@@ -238,7 +238,7 @@ def test_reader():
     row = conn.execute("SELECT id, unread, feedurl FROM rss_item WHERE guid='g1'").fetchone()
     assert (row["unread"], row["feedurl"]) == (1, "F1")
     # Refetching a read item must not revive or duplicate it; new items still arrive
-    reader.mark_read(conn, row["id"])
+    reader.mark_read(conn, "g1")
     assert reader.store_feed(conn, "F1", "源一",
                              Parsed([{"id": "g1", "title": "一"}, {"id": "g2", "title": "二"}])) == 1
     assert tuple(conn.execute("SELECT count(*), sum(unread) FROM rss_item").fetchone()) == (2, 1)
@@ -285,6 +285,13 @@ def test_reader():
     # The article path keeps exactly one read retry: a mid-response drop counts as
     # a read error, and for an export a second try beats a lost article.
     assert seen["x_retries"].connect == 0 and seen["x_retries"].read == 1
+    # A comment inside a heading crashes trafilatura when it is handed a tree: every
+    # Netflix article failed this way
+    page = ("<html><body><article><h1>Ti<!-- c -->tle</h1><?php x ?>"
+            + "".join(f"<p>A real sentence, number {i}, about serving models.</p>" for i in range(10))
+            + "</article></body></html>").encode()
+    with mock.patch.object(urllib3, "request", lambda *a, **k: Resp(200, page)):
+        assert "A real sentence" in grab.extract("https://x/")[1]
     with mock.patch.object(urllib3, "request", lambda *a, **k: Resp(503)):
         try:
             reader.fetch("https://x/")
@@ -299,7 +306,7 @@ def test_reader():
     wal = Path(tf.mkdtemp()) / "wal.db"
     c1 = reader.connect(wal)
     reader.store_feed(c1, "F", None, Parsed([{"id": f"w{i}", "title": "x"} for i in range(50)]))
-    ids = [r[0] for r in c1.execute("SELECT id FROM rss_item")]
+    ids = [r[0] for r in c1.execute("SELECT guid FROM rss_item")]
 
     def writer():
         c2 = reader.connect(wal)
@@ -320,7 +327,7 @@ def test_reader():
     class Locked:
         rolled_back = False
 
-        def execute(self, *args):
+        def executemany(self, *args):
             raise reader.sqlite3.OperationalError("database is locked")
 
         def rollback(self):
@@ -401,7 +408,7 @@ def test_reader():
     sconn.close()
 
     class Boom:                                             # read state cannot be written
-        def execute(self, *a):
+        def executemany(self, *a):
             raise reader.sqlite3.OperationalError("database is locked")
 
         def rollback(self):
@@ -523,8 +530,16 @@ def test_reader_ui():
             app.selected["orphan"] = ("https://gone/x", "孤儿")
             await pilot.press("u")
             assert not app.selected
-            await pilot.press("down", "right")           # back into the second feed
-            assert isinstance(app.screen, reader.ArticlesScreen)
+            # Exporting marked the second feed read, so its row is gone. Bring it back.
+            def all_unread():
+                app.conn.execute("UPDATE rss_item SET unread=1")
+                app.conn.commit()
+                app.screen.load()
+
+            assert feed_table.row_count == 2, feed_table.row_count
+            all_unread()
+            await pilot.press("up", "right")             # back into the second feed
+            assert app.screen.source == "https://f2/"
             # No selection: b exports the cursor row, and a failed start leaves
             # it ticked for a retry like any other row
             exported.clear()
@@ -535,6 +550,7 @@ def test_reader_ui():
             assert len(app.selected) == 1, app.selected
             await pilot.press("u")                       # drop the retry candidate
             assert not app.selected
+            all_unread()
             # r in the article list runs the same full refresh
             manual_refresh = []
             with mock.patch.object(app, "do_refresh", lambda: manual_refresh.append(1)):
@@ -637,13 +653,24 @@ def test_reader_ui():
                 await pilot.press("left")
 
             # Performance: time opening the 3045-row feed
-            await pilot.press("left", "down", "down", "right")
+            await pilot.press("left", "down", "right")
             t0 = time_.perf_counter()
             await pilot.pause()
             big_open = time_.perf_counter() - t0
             table = app.screen.query_one(reader.DataTable)
             assert table.row_count == 3045
             assert big_open < 1.0, f"the large feed took {big_open:.2f}s to open"
+
+            # A reload leaves the viewport where it was, not only the cursor
+            table.move_cursor(row=1500)
+            await pilot.pause()
+            await pilot.press("up", "up", "up")
+            await pilot.pause()
+            at = (table.cursor_row, table.scroll_offset.y)
+            assert at[1] > 1000, at
+            app.screen.load()
+            await pilot.pause()
+            assert (table.cursor_row, table.scroll_offset.y) == at
 
             # / filters by title as you type, case-insensitively
             await pilot.press("/")
@@ -726,6 +753,131 @@ def test_reader_ui():
             assert "already running" in str(e)
         holder.close()
     print(f"  (3045 rows opened in {big_open*1000:.0f}ms)")
+
+
+def test_recent_and_catch_up():
+    """The last-7-days row, A, read-on-export, and the cursor surviving a reload."""
+    import asyncio
+    import tempfile
+    import time as time_
+    from unittest import mock
+
+    import reader
+
+    tmp = tempfile.mkdtemp()
+    dbp = Path(tmp) / "cache.db"
+    conn = reader.connect(dbp)
+    now, day = int(time_.time()), 86400
+
+    def put(feed, i, ago, title=None):
+        conn.execute(
+            "INSERT INTO rss_item (guid,title,author,url,feedurl,pubDate,content,unread)"
+            " VALUES (?,?,?,?,?,?,?,1)",
+            (f"{feed}-{i}", title or f"{feed} {i}", "", f"https://{feed}/{i}",
+             f"https://{feed}/", int(now - ago * day), "<p>x</p>"))
+
+    for i in range(25):                              # a firehose, all within the last day
+        put("busy", i, 0.01 * (i + 1))
+    put("slow", 0, 3, "Rust in slow")
+    put("slow", 1, 400)                              # backlog
+    put("slow", 2, 500)
+    put("old", 0, 30)                                # nothing recent
+    put("gone", 0, 1)                                # not one of today's feeds
+    put("slow", 9, -400)                             # a bogus future date must not pin itself on top
+    conn.commit()
+
+    got = reader.recent_items(conn, ["https://busy/", "https://slow/", "https://old/"])
+    assert [r["guid"] for r in got] == [f"busy-{i}" for i in range(10)] + ["slow-0"], \
+        [r["guid"] for r in got]
+    assert reader.recent_items(conn, []) == []
+
+    def unread(feed):
+        return conn.execute("SELECT coalesce(sum(unread),0) FROM rss_item WHERE feedurl=?",
+                            (f"https://{feed}/",)).fetchone()[0]
+
+    async def drive():
+        long = "Slow" * 20                                # must not push the title off screen
+        cfg = {"feeds": ['https://busy/ "~Busy"', f'https://slow/ "~{long}"', 'https://old/ "~Old"']}
+        app = reader.Reader(cfg)
+        async with app.run_test(size=(80, 12)) as pilot:
+            await pilot.pause()
+            feeds = app.screen.query_one(reader.DataTable)
+            names = lambda: [feeds.get_row_at(i)[1].plain for i in range(feeds.row_count)]
+            assert names() == ["Last 7 days", "Busy", long, "Old"], names()
+            assert feeds.get_row_at(0)[0].plain == "11"
+
+            await pilot.press("right")
+            recent = app.screen
+            table = recent.query_one(reader.DataTable)
+            assert table.row_count == 11
+            assert [c.plain for c in table.get_row_at(10)][3:] == [long[:24], "Rust in slow"]
+            # A reload (the hourly refresh) keeps the cursor on the same article
+            await pilot.press("down", "down")
+            here = recent.current()["guid"]
+            put("busy", 99, 0)
+            conn.commit()
+            recent.load()
+            assert recent.current()["guid"] == here
+            # Export marks what started read, and leaves what did not start unread
+            await pilot.press("space", "space")
+            picked = list(app.selected)
+            assert picked[0] == here
+            with mock.patch.object(reader.grab, "export_bg", lambda items: [None, OSError("nope")]):
+                await pilot.press("b")
+            state = {r["guid"]: r["unread"] for r in recent.rows.values()}
+            assert (state[picked[0]], state[picked[1]]) == (0, 1), state
+            assert unread("busy") == 25                       # 26 rows, one exported
+            await pilot.press("u")
+            # Typing a filter puts the cursor on the first match, and esc keeps the
+            # article it was on
+            await pilot.press("/", *"busy")
+            assert table.row_count > 5 and table.cursor_row == 0, table.cursor_row
+            await pilot.press("enter", "down", "down")
+            here = recent.current()["guid"]
+            await pilot.press("escape")
+            await pilot.pause()
+            assert recent.current()["guid"] == here
+            # / searches across feeds and A marks only the matches
+            await pilot.press("/", *"rust")
+            assert table.row_count == 1
+            await pilot.press("enter", "A")
+            assert (unread("slow"), unread("busy")) == (3, 25)
+            # A failed write says so and leaves everything unread
+            await pilot.press("escape")
+            notes = []
+            with mock.patch.object(reader, "mark_read",
+                                   side_effect=reader.sqlite3.OperationalError("locked")), \
+                 mock.patch.object(type(app), "notify",
+                                   lambda self, msg, **kw: notes.append(str(msg))):
+                await pilot.press("A")
+            assert unread("busy") == 25 and notes == ["Could not mark as read: locked"], notes
+
+            # Feed list: back on the row we left; A clears that feed, and only that one,
+            # and the cursor stays put for the next
+            await pilot.press("left")
+            await pilot.press("down", "right", "left")
+            assert feeds.cursor_row == 1
+            await pilot.press("A")
+            assert (unread("busy"), unread("slow"), unread("old")) == (0, 3, 1)
+            # The recent row went too, so everything moved up two: the cursor must be on
+            # the feed after Busy, or the next A clears one the user never pointed at
+            assert names() == [long, "Old"], names()
+            assert feeds.cursor_row == 0
+            await pilot.press("A")
+            assert (unread("slow"), unread("old")) == (0, 1)
+            # An export from here refreshes the counts
+            app.selected["old-0"] = ("https://old/0", "old 0")
+            with mock.patch.object(reader.grab, "export_bg", lambda items: [None]):
+                await pilot.press("b")
+            assert "All caught up" in names()[0], names()
+            await pilot.press("A")                            # the placeholder row: nothing to do
+        assert unread("gone") == 1, "only what was on screen may change"
+
+    with mock.patch.object(reader, "DB", dbp), \
+         mock.patch.object(reader.grab, "STATE", Path(tmp)), \
+         mock.patch.object(reader, "refresh", lambda *a, **k: 0):
+        asyncio.run(drive())
+    conn.close()
 
 
 def test_stream_md():

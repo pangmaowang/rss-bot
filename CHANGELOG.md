@@ -8,7 +8,26 @@ is committed. This is not a release changelog.
 Entry format: one heading line (date and what you did), then the files you
 touched, how you verified it, and any risk you left behind.
 
-## 2026-11-02 — layout cleanup: session layer, CLI dispatch, named tests
+## 2026-12-22 — last-7-days view, `A` marks read, Netflix articles fixed
+
+- `grab.py` `extract()`: comments and processing instructions are dropped at parse
+  time. trafilatura crashes on a comment inside a heading when it is handed a tree;
+  every Netflix article tried failed this way.
+- `reader.py`: the feed list opens with "Last 7 days", the 10 newest per feed across
+  today's feeds, in the existing article screen plus a feed column. `A` marks read:
+  the visible rows, or the feed under the cursor. A started export marks its articles
+  read. `mark_read()` takes guids and is still the only writer of `unread=0`.
+- `reader.py` `refill()`: both lists keep the viewport and the cursor across a reload,
+  moving to the next surviving row when the cursor's row is gone. Typing in the filter
+  still starts at the first match.
+- Docs: invariant 2 and a new section in `design/reader.md`, both README key tables.
+- Verified: new checks failed before the code; suite, `py_compile` and
+  `git diff --check` pass after. On a copy of the real database refreshed live: 50
+  items from 13 feeds, 4ms to load; 4 of 4 Netflix articles extract.
+- Risk: `A` has no undo. An export that starts and then fails is already marked read;
+  the notification and grab.log are what is left of it.
+
+## 2026-11-02 — layout cleanup: session layer, CLI dispatch, named tests (in ce40309)
 
 - Layout only. No storage, fetching, keys, or schema change. Still two
   production files.
