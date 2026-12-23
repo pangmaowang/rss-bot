@@ -10,7 +10,7 @@ kept its syntax, and the day-to-day key bindings kept their meaning.
 
 ## Layers
 
-`reader.py` is three layers in one file:
+`reader.py` is four layers in one file, in that order:
 
 - **storage**: stdlib `sqlite3` over `~/.local/state/grab/cache.db`, four
   queries: list a feed's items, insert new items by guid, flip `unread`, save
@@ -18,6 +18,9 @@ kept its syntax, and the day-to-day key bindings kept their meaning.
 - **fetching**: `feedparser` per feed, conditional requests via
   `If-None-Match` / `If-Modified-Since`, up to 8 feeds at a time in a thread
   pool. One feed failing does not end the round.
+- **session**: `ReadingSession` owns the current article, the mode, the
+  read-marking, and the producer lifetime. Not UI: the screen only displays
+  and navigates.
 - **UI**: Textual screens: feed list, article list, reading view. Every
   operation runs in a worker, so the list stays responsive while a page is
   being fetched or translated.

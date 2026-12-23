@@ -553,52 +553,45 @@ def grab(url: str, out_dir: Path, title: str | None = None, zh: bool = False) ->
         return path
 
 
-def main() -> None:
-    args = sys.argv[1:]
-    cfg = load_config()
-    # Bare command in a terminal opens the reader; bare command in a pipe reads URLs
-    # from stdin. Without the split, typing `rss` would block on stdin and look hung.
-    if args[:1] == ["start"] or (not args and sys.stdin.isatty()):
-        start(cfg)                              # execs, does not return
-    # Preview: the same fetch, printed instead of saved. --zh adds translation.
-    if args[:1] == ["--read"] and len(args) in (2, 3):
-        zh = "--zh" in args
-        url = next((a for a in args[1:] if not a.startswith("--")), "")
-        try:
-            check_url(url)
-            got = extract(url)
-        except Exception as e:                  # this feeds a pager; no traceback dump
-            sys.exit(f"Fetch error: {e}")
-        if not got:
-            sys.exit(f"No article text found (anti-bot?) — open it manually: {url}")
-        doc = document(got[0], url, got[1])
-        if not zh:
-            print(doc)
-            return
-        # An article takes tens of seconds, so waiting for all of it is a blank screen.
-        # In a terminal open the Textual reader; in a pipe emit plain markdown.
-        if sys.stdout.isatty():
-            read_zh(doc)
-            return
-        out = 0
-        try:
-            for chunk in translate_stream(doc):
-                print(chunk, end="", flush=True)
-                out += 1
-            print()
-        except RuntimeError as e:
-            if not out:                        # nothing came out: no original to fall back to
-                sys.exit(str(e))
-            print(f"\n\n⚠️ {e}")               # cut off midway: say so, keep what arrived
-        except BrokenPipeError:                # downstream left early
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-            sys.exit(0)
-        except KeyboardInterrupt:
-            sys.exit(130)
+def cmd_read(args) -> None:
+    """Preview: the same fetch, printed instead of saved. --zh adds translation."""
+    zh = "--zh" in args
+    url = next((a for a in args[1:] if not a.startswith("--")), "")
+    try:
+        check_url(url)
+        got = extract(url)
+    except Exception as e:                  # this feeds a pager; no traceback dump
+        sys.exit(f"Fetch error: {e}")
+    if not got:
+        sys.exit(f"No article text found (anti-bot?) — open it manually: {url}")
+    doc = document(got[0], url, got[1])
+    if not zh:
+        print(doc)
         return
-    bg = args[:1] == ["--bg"]                   # our own background export: log and notify
-    if bg:
-        args = args[1:]
+    # An article takes tens of seconds, so waiting for all of it is a blank screen.
+    # In a terminal open the Textual reader; in a pipe emit plain markdown.
+    if sys.stdout.isatty():
+        read_zh(doc)
+        return
+    out = 0
+    try:
+        for chunk in translate_stream(doc):
+            print(chunk, end="", flush=True)
+            out += 1
+        print()
+    except RuntimeError as e:
+        if not out:                        # nothing came out: no original to fall back to
+            sys.exit(str(e))
+        print(f"\n\n⚠️ {e}")               # cut off midway: say so, keep what arrived
+    except BrokenPipeError:                # downstream left early
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+def cmd_export(args, cfg: dict, bg: bool) -> None:
+    """Write files; --bg logs and notifies. Extra arguments are a typo."""
     if len(args) > 2:                           # extra arguments are a typo, not something to ignore
         sys.exit(f"Too many arguments ({len(args)}). Usage: grab.py [--bg] <URL> [title]")
     if args:
@@ -639,6 +632,23 @@ def main() -> None:
             if bg:
                 notify("✓ Exported", path.stem)
     sys.exit(1 if failed else 0)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    cfg = load_config()
+    # Bare command in a terminal opens the reader; bare command in a pipe reads URLs
+    # from stdin. Without the split, typing `rss` would block on stdin and look hung.
+    if args[:1] == ["start"] or (not args and sys.stdin.isatty()):
+        start(cfg)                              # execs, does not return
+    # Preview: the same fetch, printed instead of saved. --zh adds translation.
+    if args[:1] == ["--read"] and len(args) in (2, 3):
+        cmd_read(args)
+        return
+    bg = args[:1] == ["--bg"]                   # our own background export: log and notify
+    if bg:
+        args = args[1:]
+    cmd_export(args, cfg, bg)
 
 
 if __name__ == "__main__":

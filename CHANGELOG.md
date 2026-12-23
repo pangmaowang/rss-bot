@@ -8,6 +8,23 @@ is committed. This is not a release changelog.
 Entry format: one heading line (date and what you did), then the files you
 touched, how you verified it, and any risk you left behind.
 
+## 2026-11-02 — layout cleanup: session layer, CLI dispatch, named tests
+
+- Layout only. No storage, fetching, keys, or schema change. Still two
+  production files.
+- `reader.py`: `summary_md` and `ReadingSession` sit with domain logic,
+  before CSS and screens. File docstring and `design/reader.md` now list
+  four layers: storage, fetching, session, UI.
+- `grab.py`: `--read` is `cmd_read`, write/notify loop is `cmd_export`;
+  `main()` only dispatches. Argv and `isatty` behaviour unchanged.
+- `test_grab.py`: leftover asserts in `main()` became `test_todays_feeds`,
+  `test_slugify`, `test_hn_item`, `test_cli_read`, `test_export_bg`,
+  `test_grab_write`. `main()` calls every `test_*` in definition order.
+- Verified: suite passed on `main` before the move; suite + `py_compile` +
+  `git diff --check` pass after.
+- Risk: none known. `test_grab_write` restores `grab.extract` after it
+  patches the module so a later `test_*` cannot inherit the stub.
+
 ## 2026-08-31 — reading starts at the top; b exports from the feed list too
 
 - `reader.py` `StreamScreen.on_mount` / `grab.py` `read_zh`: dropped the

@@ -805,13 +805,8 @@ def test_stream_md():
     assert "第0段" in out, out                    # whatever rendered before the stop stays
 
 
-def main():
-    test_config()
-    test_stream()
-    test_stream_md()
-    test_reader()
-    test_reader_ui()
-    # Today's feeds: parse once, rotate by tag, dedupe by url. day % len picks the group.
+def test_todays_feeds():
+    """Today's feeds: parse once, rotate by tag, dedupe by url. day % len picks the group."""
     import reader as _reader
     cfg_feeds = {"feeds": ["https://hn/rss", 'https://a/f "~A" ai', 'https://e/f "~E" eng',
                            'https://x/f "~The ai digest" eng',   # a bare word in the name is not a tag
@@ -828,15 +823,21 @@ def main():
     dup = {"feeds": ['https://x/f "~B" ai', 'https://x/f "~A"'], "rotate": ["ai", "eng"]}
     assert [(f.url, f.alias) for f in _reader.todays_feeds(dup, 0)] == [("https://x/f", "B")]
     assert _reader.todays_feeds(dup, 1) == [], "the first line carries ai, so the feed is out on eng days"
-    # slugify: keep CJK, collapse punctuation, truncate, fall back on an empty title
+
+
+def test_slugify():
+    """Keep CJK, collapse punctuation, truncate, fall back on an empty title."""
     assert grab.slugify("Hello, 世界! (2026)") == "Hello-世界-2026"
     assert len(grab.slugify("啊" * 100)) == 60
     assert grab.slugify("///") == "untitled"
     assert grab.slugify("") == "untitled"
 
-    # HN item pages: mock Algolia, check the post body and comments render with tags stripped
+
+def test_hn_item():
+    """HN item pages: mock Algolia, check the post body and comments render with tags stripped."""
     import io
     import json
+    import re as _re
     import unittest.mock as mock
 
     algolia = json.dumps({
@@ -857,13 +858,16 @@ def main():
     assert "**bob**: 同意'观点" in body, body      # HTML entities decoded
     assert "<p>" not in body and "<i>" not in body
     # A non-HN host must not hit that branch (extract would go online, so only check the match)
-    import re as _re
     assert not _re.match(r"https?://news\.ycombinator\.com/item\?id=(\d+)",
                          "https://example.com/item?id=1")
 
-    # --read --zh routing: translation wraps the preview only, never the saved file.
-    # The preview streams through translate_stream and prints piece by piece.
+
+def test_cli_read():
+    """--read --zh routing: translation wraps the preview only, never the saved file.
+    The preview streams through translate_stream and prints piece by piece."""
     import sys as _sys
+    import unittest.mock as mock
+
     with mock.patch.object(grab, "extract", return_value=("T", "B")), \
          mock.patch("sys.stdout.isatty", return_value=False), \
          mock.patch.object(grab, "translate_stream",
@@ -882,7 +886,12 @@ def main():
         grab.main()
     assert not tr.called                        # without --zh the translation API is never touched
 
-    # Background export: the UI passes (url, title), one --bg process each, one log file
+
+def test_export_bg():
+    """Background export: the UI passes (url, title), one --bg process each, one log file."""
+    import sys as _sys
+    import unittest.mock as mock
+
     spawned = []
     with tempfile.TemporaryDirectory() as d, \
          mock.patch.object(grab, "STATE", Path(d)), \
@@ -958,72 +967,87 @@ def main():
         except SystemExit as e:
             assert "Too many arguments" in str(e), e
 
-    with tempfile.TemporaryDirectory() as d:
-        out = Path(d)
-        grab.extract = lambda url: ("同一个标题", "正文" * 200)
 
-        p1 = grab.grab("https://a.example/1", out)
-        p2 = grab.grab("https://b.example/2", out)
-        # Same title, no overwrite: both files exist and point at their own source
-        assert p1 != p2, (p1, p2)
-        assert p1.exists() and p2.exists()
-        assert "https://a.example/1" in p1.read_text(encoding="utf-8")
-        assert "https://b.example/2" in p2.read_text(encoding="utf-8")
+def test_grab_write():
+    """Saved files: unique names, exclusive create, header rebuild, fallback, URL check."""
+    import unittest.mock as mock
 
-        # Parallel --bg race: unique() said the name was free but another process
-        # created it first; the exclusive create must take the next name, not
-        # overwrite the winner's file
-        taken = out / "抢先.md"
-        taken.write_text("先到的", encoding="utf-8")
-        with mock.patch.object(grab, "unique", side_effect=[taken, out / "抢先-2.md"]):
-            pr = grab.grab("https://r.example/9", out, title="抢先")
-        assert pr == out / "抢先-2.md", pr
-        assert taken.read_text(encoding="utf-8") == "先到的"
+    saved_extract = grab.extract
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            grab.extract = lambda url: ("同一个标题", "正文" * 200)
 
-        # Header format: this is what a markdown reader shows as title and back link
-        head = p1.read_text(encoding="utf-8").split("---")[0]
-        assert head == "# 同一个标题\n\n> Source: https://a.example/1\n\n", repr(head)
+            p1 = grab.grab("https://a.example/1", out)
+            p2 = grab.grab("https://b.example/2", out)
+            # Same title, no overwrite: both files exist and point at their own source
+            assert p1 != p2, (p1, p2)
+            assert p1.exists() and p2.exists()
+            assert "https://a.example/1" in p1.read_text(encoding="utf-8")
+            assert "https://b.example/2" in p2.read_text(encoding="utf-8")
 
-        # A caller-supplied title wins, matching what the list showed
-        p3 = grab.grab("https://c.example/3", out, title="列表里的标题")
-        assert p3.name == "列表里的标题.md", p3.name
+            # Parallel --bg race: unique() said the name was free but another process
+            # created it first; the exclusive create must take the next name, not
+            # overwrite the winner's file
+            taken = out / "抢先.md"
+            taken.write_text("先到的", encoding="utf-8")
+            with mock.patch.object(grab, "unique", side_effect=[taken, out / "抢先-2.md"]):
+                pr = grab.grab("https://r.example/9", out, title="抢先")
+            assert pr == out / "抢先-2.md", pr
+            assert taken.read_text(encoding="utf-8") == "先到的"
 
-        # translate=true saves the translation and names the file after its H1. The
-        # model does move the H1 below the source line, so use a reordered fixture.
-        with mock.patch.object(grab, "translate", side_effect=lambda d:
-                               "> Source: https://e.example/5\n\n---\n\n# 中文标题\n\n译文"):
-            p4 = grab.grab("https://e.example/5", out, title="English Title", zh=True)
-        assert p4.name == "中文标题.md", p4.name
-        got = p4.read_text(encoding="utf-8")
-        assert got == "# 中文标题\n\n> Source: https://e.example/5\n\n---\n\n译文\n", repr(got)
+            # Header format: this is what a markdown reader shows as title and back link
+            head = p1.read_text(encoding="utf-8").split("---")[0]
+            assert head == "# 同一个标题\n\n> Source: https://a.example/1\n\n", repr(head)
 
-        # Only the single leading H1 belongs to the header: a heading that opens
-        # the body must survive the rebuild, not vanish into the eaten run
-        with mock.patch.object(grab, "translate", side_effect=lambda d:
-                               "# 标题甲\n\n> Source: https://g.example/7\n\n---\n\n# 引言\n\n正文"):
-            p6 = grab.grab("https://g.example/7", out, title="X", zh=True)
-        assert p6.name == "标题甲.md", p6.name
-        assert p6.read_text(encoding="utf-8") == \
-            "# 标题甲\n\n> Source: https://g.example/7\n\n---\n\n# 引言\n\n正文\n", \
-            repr(p6.read_text(encoding="utf-8"))
+            # A caller-supplied title wins, matching what the list showed
+            p3 = grab.grab("https://c.example/3", out, title="列表里的标题")
+            assert p3.name == "列表里的标题.md", p3.name
 
-        # A failed translation must not lose the text already fetched: save the original
-        with mock.patch.object(grab, "translate", side_effect=RuntimeError("翻译接口挂了")):
-            p5 = grab.grab("https://f.example/6", out, title="Fallback", zh=True)
-        assert p5.read_text(encoding="utf-8").startswith("# Fallback"), p5.read_text()
+            # translate=true saves the translation and names the file after its H1. The
+            # model does move the H1 below the source line, so use a reordered fixture.
+            with mock.patch.object(grab, "translate", side_effect=lambda d:
+                                   "> Source: https://e.example/5\n\n---\n\n# 中文标题\n\n译文"):
+                p4 = grab.grab("https://e.example/5", out, title="English Title", zh=True)
+            assert p4.name == "中文标题.md", p4.name
+            got = p4.read_text(encoding="utf-8")
+            assert got == "# 中文标题\n\n> Source: https://e.example/5\n\n---\n\n译文\n", repr(got)
 
-        # No article text gives None, not an exception
-        grab.extract = lambda url: None
-        assert grab.grab("https://d.example/4", out) is None
+            # Only the single leading H1 belongs to the header: a heading that opens
+            # the body must survive the rebuild, not vanish into the eaten run
+            with mock.patch.object(grab, "translate", side_effect=lambda d:
+                                   "# 标题甲\n\n> Source: https://g.example/7\n\n---\n\n# 引言\n\n正文"):
+                p6 = grab.grab("https://g.example/7", out, title="X", zh=True)
+            assert p6.name == "标题甲.md", p6.name
+            assert p6.read_text(encoding="utf-8") == \
+                "# 标题甲\n\n> Source: https://g.example/7\n\n---\n\n# 引言\n\n正文\n", \
+                repr(p6.read_text(encoding="utf-8"))
 
-        # Anything but http(s) is refused: feed URLs are untrusted and file:// reads local files
-        for bad in ("file:///etc/passwd", "javascript:alert(1)", "ftp://x/y", "/etc/passwd"):
-            try:
-                grab.grab(bad, out)
-                assert False, f"should refuse {bad}"
-            except ValueError:
-                pass
+            # A failed translation must not lose the text already fetched: save the original
+            with mock.patch.object(grab, "translate", side_effect=RuntimeError("翻译接口挂了")):
+                p5 = grab.grab("https://f.example/6", out, title="Fallback", zh=True)
+            assert p5.read_text(encoding="utf-8").startswith("# Fallback"), p5.read_text()
 
+            # No article text gives None, not an exception
+            grab.extract = lambda url: None
+            assert grab.grab("https://d.example/4", out) is None
+
+            # Anything but http(s) is refused: feed URLs are untrusted and file:// reads local files
+            for bad in ("file:///etc/passwd", "javascript:alert(1)", "ftp://x/y", "/etc/passwd"):
+                try:
+                    grab.grab(bad, out)
+                    assert False, f"should refuse {bad}"
+                except ValueError:
+                    pass
+    finally:
+        grab.extract = saved_extract
+
+
+def main():
+    # Definition order, so a new test_* cannot sit uncalled. Do not sort.
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
     print("ok")
 
 

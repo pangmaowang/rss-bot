@@ -2,8 +2,8 @@
 """Textual reader, the replacement for newsboat. Design notes: design/reader.md.
 
 It keeps reading newsboat's cache.db with an identical schema, so read state
-carries over with no migration. Three layers live here: storage (sqlite),
-fetching (feedparser), and UI (Textual).
+carries over with no migration. Four layers live here: storage (sqlite),
+fetching (feedparser), session (read-marking and producers), and UI (Textual).
 
 Invariants, documented in design/reader.md. Change the doc before the code:
 - No DELETE. Feeds that rotate out or get unsubscribed keep their rows.
@@ -300,50 +300,7 @@ def refresh(conn, feeds: list[Feed], report=lambda url, got: None) -> int:
     return total
 
 
-# -- UI ----------------------------------------------------------------
-# No point deferring the Textual imports: this file is the reader.
-
-from rich.text import Text                       # noqa: E402 (textual ships rich)
-from textual import work                         # noqa: E402
-from textual.app import App, ComposeResult       # noqa: E402
-from textual.binding import Binding              # noqa: E402
-from textual.containers import VerticalScroll    # noqa: E402
-from textual.screen import Screen                # noqa: E402
-from textual.worker import WorkerError           # noqa: E402
-from textual.widgets import DataTable, Footer, Input, Markdown  # noqa: E402
-
-RELOAD_MINUTES = 60                  # newsboat's reload-time; nobody ever changed it
-
-# Cyberpunk palette: rose for emphasis, cyan for anything pressable, pink used once
-# for the header. Hierarchy comes from brightness, applied per row rather than in CSS.
-CSS = """
-Screen { background: #121212; }
-DataTable {
-    height: 1fr;
-    margin: 1 2 0 2;
-    background: #121212;
-    overflow-x: hidden;
-}
-DataTable > .datatable--header { color: #ff5faf; background: #1c1c1c; text-style: bold; }
-DataTable > .datatable--odd-row { background: #161616; }
-DataTable > .datatable--cursor { background: #303030; }
-VerticalScroll { margin: 1 3 0 3; padding: 0 1; }
-Screen * {
-    scrollbar-size-vertical: 1;
-    scrollbar-color: #303030;
-    scrollbar-color-hover: #585858;
-    scrollbar-color-active: #5fd7d7;
-    scrollbar-background: #121212;
-    scrollbar-background-hover: #121212;
-    scrollbar-background-active: #121212;
-}
-Footer { background: #1c1c1c; }
-Footer .footer--key { color: #5fd7d7; }
-#filter { background: #1c1c1c; color: #d0d0d0; border: none; height: 1; margin: 0 2; padding: 0 1; }
-"""
-
-UNREAD, READ, MARK = "bold #d0d0d0", "#585858", "#5fd7d7 bold"
-
+# -- reading session ---------------------------------------------------
 
 def summary_md(row) -> str:
     """The feed's own summary (the content column, HTML) as readable markdown.
@@ -406,6 +363,51 @@ class ReadingSession:
                 yield from grab.punct_lines(grab.translate_stream(doc, stop))
 
         return pieces, stop
+
+
+# -- UI ----------------------------------------------------------------
+# No point deferring the Textual imports: this file is the reader.
+
+from rich.text import Text                       # noqa: E402 (textual ships rich)
+from textual import work                         # noqa: E402
+from textual.app import App, ComposeResult       # noqa: E402
+from textual.binding import Binding              # noqa: E402
+from textual.containers import VerticalScroll    # noqa: E402
+from textual.screen import Screen                # noqa: E402
+from textual.worker import WorkerError           # noqa: E402
+from textual.widgets import DataTable, Footer, Input, Markdown  # noqa: E402
+
+RELOAD_MINUTES = 60                  # newsboat's reload-time; nobody ever changed it
+
+# Cyberpunk palette: rose for emphasis, cyan for anything pressable, pink used once
+# for the header. Hierarchy comes from brightness, applied per row rather than in CSS.
+CSS = """
+Screen { background: #121212; }
+DataTable {
+    height: 1fr;
+    margin: 1 2 0 2;
+    background: #121212;
+    overflow-x: hidden;
+}
+DataTable > .datatable--header { color: #ff5faf; background: #1c1c1c; text-style: bold; }
+DataTable > .datatable--odd-row { background: #161616; }
+DataTable > .datatable--cursor { background: #303030; }
+VerticalScroll { margin: 1 3 0 3; padding: 0 1; }
+Screen * {
+    scrollbar-size-vertical: 1;
+    scrollbar-color: #303030;
+    scrollbar-color-hover: #585858;
+    scrollbar-color-active: #5fd7d7;
+    scrollbar-background: #121212;
+    scrollbar-background-hover: #121212;
+    scrollbar-background-active: #121212;
+}
+Footer { background: #1c1c1c; }
+Footer .footer--key { color: #5fd7d7; }
+#filter { background: #1c1c1c; color: #d0d0d0; border: none; height: 1; margin: 0 2; padding: 0 1; }
+"""
+
+UNREAD, READ, MARK = "bold #d0d0d0", "#585858", "#5fd7d7 bold"
 
 
 class StreamScreen(Screen):
